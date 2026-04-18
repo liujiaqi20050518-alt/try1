@@ -478,7 +478,7 @@ class SpectralKDLoss(nn.Module):
 
 # =========== 新增：正宗的 FreqD 特征蒸馏 Loss ===========
 class FreqDKDLoss(nn.Module):
-    def __init__(self, gamma=0.01, feat_weight=0.05): 
+    def __init__(self, gamma=0.01, feat_weight=0.005): 
         super().__init__()
         self.gamma = gamma
         self.feat_weight = feat_weight
@@ -501,14 +501,60 @@ class FreqDKDLoss(nn.Module):
         ) * (T * T)
         
         # 3. FreqD 特征蒸馏：直接计算图滤波后的均方误差
-        feat_loss = F.mse_loss(s_feat_filtered_batch, t_feat_filtered_batch, reduction='none').mean(dim=-1, keepdim=True)
-        
+        # 3. FreqD 特征蒸馏：加入归一化安全阀
+        # s_feat_norm = F.normalize(s_feat_filtered_batch, p=2, dim=-1)
+        # t_feat_norm = F.normalize(t_feat_filtered_batch, p=2, dim=-1)
+        # 🚀 修复 3：严格对齐论文 Eq(8) 的 Frobenius 范数 (平方和)
+        # 注意：绝不使用 mean(dim=-1)，也绝不在这里套用 normalize！
+        feat_loss = ((s_feat_filtered_batch - t_feat_filtered_batch)**2).sum(dim=-1, keepdim=True)
         # 4. 融合计算
         hard_loss = F.binary_cross_entropy_with_logits(student_logits, true_labels.float(), reduction='none')
         kd_weight = alpha * confidence * 8.0
         
         total_loss = hard_loss + (kd_weight * soft_loss) + (self.feat_weight * feat_loss)
         return total_loss.mean()
+# class FreqDKDLoss(nn.Module):
+#     def __init__(self, gamma=0.01, feat_weight=0.05): # 🌟 因为换成了余弦距离(极值在0-2之间)，权重可以安全恢复到 0.05！
+#         super().__init__()
+#         self.gamma = gamma
+#         self.feat_weight = feat_weight
+
+#     def forward(self, student_logits, teacher_logits, 
+#                 s_feat_filtered_batch, t_feat_filtered_batch, 
+#                 true_labels, item_freqs):
+        
+#         # 1. 基础长尾衰减权重
+#         alpha = torch.exp(-self.gamma * item_freqs)
+#         teacher_probs = torch.sigmoid(teacher_logits)
+#         confidence = 1.0 - torch.abs(true_labels.float() - teacher_probs)
+        
+#         # 2. 预测层软标签蒸馏
+#         T = 5.0
+#         soft_loss = F.binary_cross_entropy(
+#             torch.sigmoid(student_logits/T), 
+#             torch.sigmoid(teacher_logits/T), 
+#             reduction='none'
+#         ) * (T * T)
+        
+#         # ==========================================================
+#         # 🚀 绝杀修复：FreqD 频域滤波 + 余弦空间对齐 (FreqD-Cosine)
+#         # ==========================================================
+#         # 此时传进来的特征已经被张老师的图滤波器洗过一遍，去掉了高频噪音。
+#         # 我们用你最成功的余弦相似度来对齐“方向”，彻底消除 4096 维绝对数值带来的梯度爆炸！
+#         # cos_sim 范围 [-1, 1]，1.0 - cos_sim 范围 [0, 2]，数值极其稳定，不会吃掉 BCE 的梯度。
+       
+#         # feat_loss = ((s_feat_filtered_batch - t_feat_filtered_batch)**2).sum(dim=-1, keepdim=True)
+#         s_dir = F.normalize(s_feat_filtered_batch, p=2, dim=-1)
+#         t_dir = F.normalize(t_feat_filtered_batch, p=2, dim=-1)
+#         t_mag = torch.norm(t_feat_filtered_batch, p=2, dim=-1, keepdim=True).detach()
+#         feat_loss = ((s_dir - t_dir)**2).sum(dim=-1, keepdim=True)
+#         # 3. 主干协同过滤 Loss
+#         hard_loss = F.binary_cross_entropy_with_logits(student_logits, true_labels.float(), reduction='none')
+#         kd_weight = alpha * confidence * 8.0
+        
+#         # 4. 融合计算
+#         total_loss = hard_loss + (kd_weight * soft_loss) + (self.feat_weight * feat_loss)
+#         return total_loss.mean()
 # ========================================================
 def uAUC_me(user, predict, label):
     if not isinstance(predict,np.ndarray):
@@ -700,10 +746,13 @@ def run_a_trail(train_config,log_file=None, save_mode=False,save_file=None,need_
     item_num = train_data[:,1].max() + 1
 
     # =========== 新增：预构建滤波器并处理大模型特征 ===========
-    H_filter = build_graph_filter(teacher_features_all, int(item_num), k=10, alpha=0.01) 
+    H_filter = build_graph_filter(teacher_features_all, int(item_num), k=10, alpha=0.45) 
     print("⚡ 预计算大模型的全局图滤波特征 (仅需计算一次)...")
-    filtered_teacher_feat_all = torch.sparse.mm(H_filter, teacher_features_all)
+    # filtered_teacher_feat_all = torch.sparse.mm(H_filter, teacher_features_all)
     # ==========================================================
+    # 🚀 修复 1：必须在滤波【前】对大模型特征进行 L2 归一化
+    teacher_features_norm = F.normalize(teacher_features_all, p=2, dim=-1)
+    filtered_teacher_feat_all = torch.sparse.mm(H_filter, teacher_features_norm)
 
     lgcn_config={
         "user_num": int(user_num),
@@ -822,7 +871,7 @@ def run_a_trail(train_config,log_file=None, save_mode=False,save_file=None,need_
 
     for epoch in range(train_config['epoch']):
         model.train()
-        target_weight = 0.01
+        target_weight = 0.005
         current_feat_weight = target_weight
             
         
@@ -852,6 +901,8 @@ def run_a_trail(train_config,log_file=None, save_mode=False,save_file=None,need_
             # =========== 修改：使用全局稀疏滤波替代原有的特征提取 ===========
             # a) 获取小模型的全量物品特征
             student_feat_all = model.get_projected_item_emb(all_iids)
+            # 🚀 修复 2：同样必须在滤波【前】对学生特征进行 L2 归一化
+            # student_feat_norm = F.normalize(student_feat_all, p=2, dim=-1)
             # b) 应用轻量级图滤波器
             filtered_student_feat_all = torch.sparse.mm(H_filter, student_feat_all)
             # c) 提取当前 Batch 的过滤后特征
@@ -1002,7 +1053,7 @@ if __name__=='__main__':
                     'embedding_size': embedding_size,
                     "epoch": 5000,
                     "eval_epoch":1,
-                    "patience":100,
+                    "patience":200,
                     "batch_size":2048,
                     "gcn_layer": 2
                 }

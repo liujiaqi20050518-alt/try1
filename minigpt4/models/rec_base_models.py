@@ -114,6 +114,7 @@ Xiangnan He et al. LightGCN: Simplifying and Powering Graph Convolution Network 
 Define models here
 """
 
+
 class LightGCN(nn.Module):
     def __init__(self, 
                  config):
